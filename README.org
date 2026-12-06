@@ -1,0 +1,16 @@
+#+title: MiniPodcast
+
+Play the audio of a YouTube video from the terminal, with as little RAM as
+possible.
+
+Listening to podcasts on YouTube in the background on an old machine means
+keeping a browser tab open. The tab costs RAM and makes the GPU render video
+nobody is watching. MiniPodcast skips the browser and the video: it plays only
+the audio stream, in the background.
+
+* Objective & AI Disclosure
+
+This is a learning project. The objective here is to learn about audio streaming and programming.
+Thus, it is obvious that no AI generated code is in here.
+
+That said, AI can be an excellent teacher. To leverage the power of LLMs Jane's Street Socratic-Tutor skill is added in =.autolith/skills/socratic-tutor/=.
