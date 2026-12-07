@@ -1,6 +1,4 @@
 #include <libavcodec/avcodec.h>
-#include <libavcodec/codec_par.h>
-#include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
@@ -19,6 +17,32 @@ static void usage(FILE* out, const char* prog) {
           prog);
 }
 
+// Sends one packet to the decoder and receives every frame it produces.
+// A NULL pkt flushes the decoder: it hands out the frames it still buffers.
+// Returns 0 on success or a negative AVERROR code.
+static int decode(AVCodecContext* decoder_ctx, AVFrame* frame,
+                  const AVPacket* pkt, size_t* total_frames,
+                  size_t* total_audio_samples) {
+  int ret = avcodec_send_packet(decoder_ctx, pkt);
+  if (ret < 0) {
+    return ret;
+  }
+
+  // 0: a frame came out.
+  // AVERROR(EAGAIN): the decoder needs the next packet.
+  // AVERROR_EOF: fully drained after a flush.
+  while ((ret = avcodec_receive_frame(decoder_ctx, frame)) >= 0) {
+    (*total_frames)++;
+    *total_audio_samples += frame->nb_samples;
+    av_frame_unref(frame);
+  }
+
+  if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+    return 0;
+  }
+  return ret;
+}
+
 int main(int argc, char* argv[]) {
   const char* prog = argc > 0 ? argv[0] : "minipodcast";
 
@@ -32,80 +56,138 @@ int main(int argc, char* argv[]) {
     return EXIT_SUCCESS;
   }
 
+  // Everything the cleanup label frees starts as NULL, so jumping there from
+  // any point frees only what was actually created.
+  int status = EXIT_FAILURE;
+  int ret;
   AVFormatContext* ctx = NULL;
-  int open_error = avformat_open_input(&ctx, argv[1], NULL, NULL);
+  AVPacket* pkt = NULL;
+  AVCodecContext* decoder_ctx = NULL;
+  AVFrame* frame = NULL;
 
-  if (open_error < 0) {
-    fprintf(stderr, "Error opening the file:\n%s\n", av_err2str(open_error));
-    return EXIT_FAILURE;
+  size_t total_stream_bytes = 0;   // Total bytes in the audio stream
+  size_t pkt_count = 0;            // Total audio packets read
+  size_t total_frames = 0;         // Total decoded audio frames
+  size_t total_audio_samples = 0;  // Total samples in those frames
+
+  ret = avformat_open_input(&ctx, argv[1], NULL, NULL);
+  if (ret < 0) {
+    fprintf(stderr, "Error opening the file:\n   %s\n", av_err2str(ret));
+    goto cleanup;
   }
-
   printf("Opened: %s\n", argv[1]);
 
-  int read_stream_error = avformat_find_stream_info(ctx, NULL);
-
-  if (read_stream_error < 0) {
-    fprintf(stderr, "Error getting stream info:\n%s\n",
-            av_err2str(read_stream_error));
-    avformat_close_input(&ctx);
-    return EXIT_FAILURE;
+  ret = avformat_find_stream_info(ctx, NULL);
+  if (ret < 0) {
+    fprintf(stderr, "Error getting stream info:\n   %s\n", av_err2str(ret));
+    goto cleanup;
   }
-
   printf("Streams info read.\n");
 
   int best_audio_stream_index =
       av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-
   if (best_audio_stream_index < 0) {
-    fprintf(stderr, "Error finding audio stream:\n%s\n",
+    fprintf(stderr, "Error finding audio stream:\n   %s\n",
             av_err2str(best_audio_stream_index));
-    avformat_close_input(&ctx);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   AVCodecParameters* par = ctx->streams[best_audio_stream_index]->codecpar;
-
   printf("Found audio stream:\n   stream %d: %s, %d Hz, %d channels\n",
          best_audio_stream_index, avcodec_get_name(par->codec_id),
          par->sample_rate, par->ch_layout.nb_channels);
 
-  // Allocate the size of a pkt
-  AVPacket* pkt = av_packet_alloc();
-
-  // Check for correct allocation
+  // Reusable packet: av_read_frame fills it, av_packet_unref empties it
+  pkt = av_packet_alloc();
   if (!pkt) {
     fprintf(stderr, "Error creating packet to decode audio\n");
-    avformat_close_input(&ctx);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
-  size_t total_stream_bytes = 0;
-  size_t pkt_count = 0;
-  int ret;
+  // Find the decoder needed for the audio codec
+  const AVCodec* decoder = avcodec_find_decoder(par->codec_id);
+  if (!decoder) {
+    fprintf(stderr, "Error: no decoder found for that audio codec\n");
+    goto cleanup;
+  }
 
+  // Give the decoder a context to operate in
+  decoder_ctx = avcodec_alloc_context3(decoder);
+  if (!decoder_ctx) {
+    fprintf(stderr, "Error: unable to create decoder context\n");
+    goto cleanup;
+  }
+
+  // Copy the stream's settings into decoder's context
+  ret = avcodec_parameters_to_context(decoder_ctx, par);
+  if (ret < 0) {
+    fprintf(stderr,
+            "Error: copying stream settings into decoder context\n   %s\n",
+            av_err2str(ret));
+    goto cleanup;
+  }
+
+  ret = avcodec_open2(decoder_ctx, decoder, NULL);
+  if (ret < 0) {
+    fprintf(stderr, "Error: opening the decoder\n   %s\n", av_err2str(ret));
+    goto cleanup;
+  }
+
+  // A packet holds compressed Opus data. The decoder turns packets into frames
+  // (AVFrame), which contain raw PCM samples you could send to a speaker. One
+  // packet isn't necessarily one frame, so decode() asks for frames until the
+  // decoder wants more input.
+  frame = av_frame_alloc();
+  if (!frame) {
+    fprintf(stderr, "Error: allocating an audio frame\n");
+    goto cleanup;
+  }
+
+  // Main loop:
+  // - Reads a packet from the file
+  // - Skips packets of other streams
+  // - Decodes packets of the audio stream
   while ((ret = av_read_frame(ctx, pkt)) >= 0) {
     if (pkt->stream_index == best_audio_stream_index) {
       total_stream_bytes += pkt->size;
       pkt_count++;
+      ret =
+          decode(decoder_ctx, frame, pkt, &total_frames, &total_audio_samples);
     }
-
-    // Unref current audio stream so av_read_frame can read the next
+    // Unref current packet so av_read_frame can read the next
     av_packet_unref(pkt);
+
+    if (ret < 0) {
+      fprintf(stderr, "Error: decoding audio packet:\n   %s\n",
+              av_err2str(ret));
+      goto cleanup;
+    }
   }
 
-  // Error reading the frame
   if (ret != AVERROR_EOF) {
-    fprintf(stderr, "Error reading audio frame:\n%s", av_err2str(ret));
-    av_packet_free(&pkt);
-    avformat_close_input(&ctx);
-    return EXIT_FAILURE;
+    fprintf(stderr, "Error: reading packet:\n   %s\n", av_err2str(ret));
+    goto cleanup;
+  }
+
+  // End of file: a NULL packet tells the decoder there's no more input, so it
+  // hands out the samples it still buffers.
+  ret = decode(decoder_ctx, frame, NULL, &total_frames, &total_audio_samples);
+  if (ret < 0) {
+    fprintf(stderr, "Error: flushing the decoder:\n   %s\n", av_err2str(ret));
+    goto cleanup;
   }
 
   printf("Total pkts read: %zu\nTotal stream bytes: %zu\n", pkt_count,
          total_stream_bytes);
+  printf("Total audio frames: %zu\nTotal audio samples: %zu\n", total_frames,
+         total_audio_samples);
 
+  status = EXIT_SUCCESS;
+
+cleanup:
+  av_frame_free(&frame);
+  avcodec_free_context(&decoder_ctx);
   av_packet_free(&pkt);
   avformat_close_input(&ctx);
-
-  return EXIT_SUCCESS;
+  return status;
 }
