@@ -4,6 +4,8 @@ tmp/
 testfiles/
 
 bin/
+compile_flags.txt
+.cache/
 
 PLAN.org
 AUTOLITH.org
