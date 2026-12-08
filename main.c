@@ -1,7 +1,10 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
+#include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +67,8 @@ int main(int argc, char* argv[]) {
   AVPacket* pkt = NULL;
   AVCodecContext* decoder_ctx = NULL;
   AVFrame* frame = NULL;
+  AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+  SwrContext* swr = NULL;
 
   size_t total_stream_bytes = 0;   // Total bytes in the audio stream
   size_t pkt_count = 0;            // Total audio packets read
@@ -133,10 +138,31 @@ int main(int argc, char* argv[]) {
     goto cleanup;
   }
 
-  // A packet holds compressed Opus data. The decoder turns packets into frames
-  // (AVFrame), which contain raw PCM samples you could send to a speaker. One
-  // packet isn't necessarily one frame, so decode() asks for frames until the
-  // decoder wants more input.
+  // Decoder has now set its sample format and layout, so the resampler can get
+  // the right input.
+
+  // Set the options for the resampler
+  ret = swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, 48000,
+                            &decoder_ctx->ch_layout, decoder_ctx->sample_fmt,
+                            decoder_ctx->sample_rate, 0, NULL);
+
+  if (ret < 0) {
+    fprintf(stderr, "Error: error setting resampler options:\n   %s\n",
+            av_err2str(ret));
+    goto cleanup;
+  }
+
+  ret = swr_init(swr);
+  if (ret < 0) {
+    fprintf(stderr, "Error: error initializing resampler:\n   %s\n",
+            av_err2str(ret));
+    goto cleanup;
+  }
+
+  // A packet holds compressed Opus data. The decoder turns packets into
+  // frames (AVFrame), which contain raw PCM samples you could send to a
+  // speaker. One packet isn't necessarily one frame, so decode() asks for
+  // frames until the decoder wants more input.
   frame = av_frame_alloc();
   if (!frame) {
     fprintf(stderr, "Error: allocating an audio frame\n");
@@ -185,6 +211,7 @@ int main(int argc, char* argv[]) {
   status = EXIT_SUCCESS;
 
 cleanup:
+  swr_free(&swr);
   av_frame_free(&frame);
   avcodec_free_context(&decoder_ctx);
   av_packet_free(&pkt);
