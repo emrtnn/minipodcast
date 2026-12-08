@@ -1,5 +1,5 @@
 CC   = gcc
-PKGS = libavformat libavcodec libavutil libavfilter
+PKGS = libavformat libavcodec libavutil libavfilter libswresample
 SRC  = main.c
 
 # make            debug build: no optimization, sanitizers, full debug info
