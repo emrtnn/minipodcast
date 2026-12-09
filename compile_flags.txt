@@ -1,9 +1,0 @@
--std=gnu17
--Wall
--Wextra
--Wpedantic
--Wshadow
--Wformat=2
--Wstrict-prototypes
--Wmissing-prototypes
--Wnull-dereference

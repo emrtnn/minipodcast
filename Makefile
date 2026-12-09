@@ -8,8 +8,13 @@ BUILD ?= debug
 
 WARNINGS = -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes \
            -Wmissing-prototypes -Wnull-dereference
-CFLAGS   = -std=gnu17 $(WARNINGS) $(shell pkg-config --cflags $(PKGS))
-LDLIBS   = $(shell pkg-config --libs $(PKGS))
+CFLAGS   = -std=gnu17 $(WARNINGS) -isystem $(MA_DIR) $(shell pkg-config --cflags $(PKGS))
+LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lpthread -lm
+
+MA_DIR = vendor/miniaudio
+MA_CFLAGS = -std=gnu17 -O2 -g
+OBJ_DIR = $(dir $(TARGET))obj
+MA_OBJ = $(OBJ_DIR)/miniaudio.o
 
 ifeq ($(BUILD),release)
   TARGET  = bin/release/minipodcast
@@ -23,13 +28,18 @@ endif
 
 all: $(TARGET) compile_flags.txt
 
-$(TARGET): $(SRC) Makefile
-	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(SRC) -o $@ $(LDFLAGS) $(LDLIBS)
-
 # Tells clangd which flags to use, so the editor sees the same errors as gcc.
 compile_flags.txt: Makefile
-	printf '%s\n' -std=gnu17 $(WARNINGS) $(shell pkg-config --cflags $(PKGS)) > $@
+	printf '%s\n' -std=gnu17 -isystem $(MA_DIR) $(WARNINGS) $(shell pkg-config --cflags $(PKGS)) > $@
+
+$(TARGET): $(SRC) $(MA_OBJ) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(SRC) $(MA_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
+
+$(MA_OBJ): $(MA_DIR)/miniaudio.c $(MA_DIR)/miniaudio.h
+	mkdir -p $(dir $@)
+	$(CC) $(MA_CFLAGS) -c $< -o $@
+
 
 run: $(TARGET)
 	./$(TARGET) testfiles/test.webm
