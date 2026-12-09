@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -5,6 +6,7 @@
 #include <libavutil/error.h>
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +22,49 @@ static void usage(FILE* out, const char* prog) {
           prog);
 }
 
-// Sends one packet to the decoder and receives every frame it produces.
+// Converts one decoded frame to the output format (s16 stereo 48 kHz) and
+// writes it to out. A NULL frame flushes the resampler: it hands out the
+// samples it still buffers. Returns 0 on success or a negative AVERROR code.
+static int resample(SwrContext* swr, const AVFrame* frame, FILE* out) {
+  const uint8_t* const* in =
+      frame ? (const uint8_t* const*)frame->extended_data : NULL;
+  int in_count = frame ? frame->nb_samples : 0;
+
+  // Upper bound of output samples per channel for this call
+  int max_out = swr_get_out_samples(swr, in_count);
+  if (max_out <= 0) {
+    return max_out;  // error, or nothing buffered to flush
+  }
+
+  // 2 channels x 2 bytes (s16) per sample
+  size_t sample_size = 2 * sizeof(int16_t);
+  uint8_t* buf = malloc((size_t)max_out * sample_size);
+  if (buf == NULL) {
+    return AVERROR(ENOMEM);
+  }
+
+  // Returns the samples per channel actually written, which can be fewer
+  // than max_out
+  int ret = swr_convert(swr, &buf, max_out, in, in_count);
+  if (ret < 0) {
+    goto cleanup;
+  }
+  if (fwrite(buf, sample_size, (size_t)ret, out) != (size_t)ret) {
+    ret = AVERROR(EIO);
+    goto cleanup;
+  }
+  ret = 0;
+
+cleanup:
+  free(buf);
+  return ret;
+}
+
+// Sends one packet to the decoder and resamples every frame it produces.
 // A NULL pkt flushes the decoder: it hands out the frames it still buffers.
 // Returns 0 on success or a negative AVERROR code.
-static int decode(AVCodecContext* decoder_ctx, AVFrame* frame,
-                  const AVPacket* pkt, size_t* total_frames,
+static int decode(AVCodecContext* decoder_ctx, SwrContext* swr, FILE* out,
+                  AVFrame* frame, const AVPacket* pkt, size_t* total_frames,
                   size_t* total_audio_samples) {
   int ret = avcodec_send_packet(decoder_ctx, pkt);
   if (ret < 0) {
@@ -37,7 +77,11 @@ static int decode(AVCodecContext* decoder_ctx, AVFrame* frame,
   while ((ret = avcodec_receive_frame(decoder_ctx, frame)) >= 0) {
     (*total_frames)++;
     *total_audio_samples += frame->nb_samples;
+    ret = resample(swr, frame, out);
     av_frame_unref(frame);
+    if (ret < 0) {
+      return ret;
+    }
   }
 
   if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
@@ -59,15 +103,15 @@ int main(int argc, char* argv[]) {
     return EXIT_SUCCESS;
   }
 
-  // Everything the cleanup label frees starts as NULL, so jumping there from
-  // any point frees only what was actually created.
+  // Resources declaration
   int status = EXIT_FAILURE;
   int ret;
   AVFormatContext* ctx = NULL;
   AVPacket* pkt = NULL;
   AVCodecContext* decoder_ctx = NULL;
   AVFrame* frame = NULL;
-  AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+  FILE* out = NULL;  // Temporary file to check resampler output converting
+                     // test.webm -> our.raw
   SwrContext* swr = NULL;
 
   size_t total_stream_bytes = 0;   // Total bytes in the audio stream
@@ -142,20 +186,50 @@ int main(int argc, char* argv[]) {
   // the right input.
 
   // Set the options for the resampler
+  // Some audio theory that will be needed
+  // Sound is a pressure wave. A microphone turns it into a voltage that changes
+  // over time. To store it digitally that wave is measured many times per
+  // second. Each measurement is a **sample**: one number for how far the
+  // speaker should be pushed out or pulled in at that moment.
+  //
+  // **Sample rate**: how many samples per second you take, in Hz. A rate can
+  // only capture frequencies up to half its value (the Nyquist limit). People
+  // hear up to about 20 kHz, so you need at least 40 kHz. That's why the common
+  // rates are 44100 Hz and 48000 Hz (video, Opus).
+  //
+  // **Sample format (bit depth)**: how each number is stored.
+  // - s16: signed 16-bit int. Classic CD and audio-device format
+  // - flt: signed 32-bit float, normally from -1.0 to 1.0. Decoders like this
+  // better because the math is simpler and it doesn't overflow in the middle of
+  // a calculation. When converting to s16, values outside ±1.0 have to be
+  // clipped.
+  //
+  // Planar vs Interleaved: the two ways to put several channels in memory.
+  // - **Planar**: the p in fltp: one array per channel, L L L L and R R R R
+  // - **Interleaved**: one array that alternates, L R L R L R. Most audio
+  // devices want this.
+
+  AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
   ret = swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, 48000,
                             &decoder_ctx->ch_layout, decoder_ctx->sample_fmt,
                             decoder_ctx->sample_rate, 0, NULL);
 
   if (ret < 0) {
-    fprintf(stderr, "Error: error setting resampler options:\n   %s\n",
+    fprintf(stderr, "Error: setting resampler options:\n   %s\n",
             av_err2str(ret));
     goto cleanup;
   }
 
   ret = swr_init(swr);
   if (ret < 0) {
-    fprintf(stderr, "Error: error initializing resampler:\n   %s\n",
-            av_err2str(ret));
+    fprintf(stderr, "Error: initializing resampler:\n   %s\n", av_err2str(ret));
+    goto cleanup;
+  }
+
+  out = fopen("testfiles/out.raw", "wb");
+  if (out == NULL) {
+    fprintf(stderr, "Error: opening testfiles/out.raw:\n   %s\n",
+            strerror(errno));
     goto cleanup;
   }
 
@@ -177,8 +251,8 @@ int main(int argc, char* argv[]) {
     if (pkt->stream_index == best_audio_stream_index) {
       total_stream_bytes += pkt->size;
       pkt_count++;
-      ret =
-          decode(decoder_ctx, frame, pkt, &total_frames, &total_audio_samples);
+      ret = decode(decoder_ctx, swr, out, frame, pkt, &total_frames,
+                   &total_audio_samples);
     }
     // Unref current packet so av_read_frame can read the next
     av_packet_unref(pkt);
@@ -197,9 +271,17 @@ int main(int argc, char* argv[]) {
 
   // End of file: a NULL packet tells the decoder there's no more input, so it
   // hands out the samples it still buffers.
-  ret = decode(decoder_ctx, frame, NULL, &total_frames, &total_audio_samples);
+  ret = decode(decoder_ctx, swr, out, frame, NULL, &total_frames,
+               &total_audio_samples);
   if (ret < 0) {
     fprintf(stderr, "Error: flushing the decoder:\n   %s\n", av_err2str(ret));
+    goto cleanup;
+  }
+
+  // Same for the resampler: a NULL frame makes it hand out what it buffers.
+  ret = resample(swr, NULL, out);
+  if (ret < 0) {
+    fprintf(stderr, "Error: flushing the resampler:\n   %s\n", av_err2str(ret));
     goto cleanup;
   }
 
@@ -211,6 +293,9 @@ int main(int argc, char* argv[]) {
   status = EXIT_SUCCESS;
 
 cleanup:
+  if (out) {
+    fclose(out);
+  }
   swr_free(&swr);
   av_frame_free(&frame);
   avcodec_free_context(&decoder_ctx);
