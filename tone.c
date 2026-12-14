@@ -1,6 +1,8 @@
+// Generated from tone.org by org-babel-tangle. Edit tone.org instead.
+
+#define SAMPLE_RATE 48000
+
 #include <math.h>
-#include <stddef.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <termios.h>
@@ -8,26 +10,21 @@
 
 #include "miniaudio.h"
 
-#define SAMPLE_RATE 48000
-
 struct tone {
-  double phase;
-  double step;
+  double phase;  // current angle in radians, kept in [0, 2π)
+  double step;   // radians to advance per frame: 2π * f / SAMPLE_RATE
 };
 
 static void callback(ma_device* dev, void* out, const void* in,
                      ma_uint32 frame_count) {
   (void)in;
-  int16_t* samples = (int16_t*)out;
+  float* samples = (float*)out;
   struct tone* t = (struct tone*)dev->pUserData;
 
   for (ma_uint32 i = 0; i < frame_count; i++) {
-    int16_t value = (int16_t)(0.2 * 32767 * sin(t->phase));
-
-    // Since we are using only one channel n = L and n+1 = R so [L R L R L R]
-    samples[(size_t)(2 * i)] = value;  // Left
-    samples[(2 * i) + 1] = value;      // Right
-
+    float value = (float)(0.2 * sin(t->phase));
+    samples[2 * i] = value;      // left
+    samples[2 * i + 1] = value;  // right
     t->phase += t->step;
     if (t->phase >= 2.0 * M_PI) {
       t->phase -= 2.0 * M_PI;
@@ -41,40 +38,44 @@ int main(void) {
   ma_device device;
 
   ma_device_config config = ma_device_config_init(ma_device_type_playback);
-  config.playback.format = ma_format_s16;
+  config.playback.format = ma_format_f32;
   config.playback.channels = 2;
   config.sampleRate = SAMPLE_RATE;
   config.dataCallback = callback;
   config.pUserData = &state;
 
-  ma_result res;
-
-  res = ma_device_init(NULL, &config, &device);
+  ma_result res = ma_device_init(NULL, &config, &device);
   if (res != MA_SUCCESS) {
-    fprintf(stderr, "Error: initializing audio device error:\n   %s\n",
+    fprintf(stderr, "Error: initializing audio device:\n   %s\n",
             ma_result_description(res));
     return status;
   }
 
   res = ma_device_start(&device);
   if (res != MA_SUCCESS) {
-    fprintf(stderr, "Error: starting audio thread:\n   %s\n",
+    fprintf(stderr, "Error: starting audio device:\n   %s\n",
             ma_result_description(res));
     goto cleanup;
   }
 
   struct termios oldt;
-  struct termios newt;
-  tcgetattr(STDIN_FILENO, &oldt);
-  newt = oldt;
-  newt.c_lflag &= ~(ICANON | ECHO);  // Disable line buffering and echo
-  tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-  printf("Press 'q' to quit...\n");
+  if (tcgetattr(STDIN_FILENO, &oldt) != 0) {
+    perror("tcgetattr");
+    goto cleanup;
+  }
+  struct termios newt = oldt;
+  newt.c_lflag &= ~(ICANON | ECHO);
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) != 0) {
+    perror("tcsetattr");
+    goto cleanup;
+  }
+
+  printf("Playing 440 Hz, press 'q' to quit\n");
   int ch;
   while ((ch = getchar()) != 'q' && ch != EOF) {
-    // Wait until 'q' is pressed
   }
-  tcsetattr(STDIN_FILENO, TCSANOW, &oldt);  // Restore terminal settings
+
+  tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
   status = EXIT_SUCCESS;
 
 cleanup:

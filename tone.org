@@ -1,0 +1,546 @@
+#+title: tone.c: a 440 Hz test tone with miniaudio
+#+property: header-args:C :tangle tone.c :noweb no-export :main no
+
+~tone.c~ is generated from this file. Edit here and tangle with ~C-c C-v t~.
+Editing ~tone.c~ directly is pointless: the next tangle overwrites it.
+
+~tone.c~ is a standalone experiment for minipodcast. It opens the default
+audio device with miniaudio and plays a pure 440 Hz tone until ~q~ is pressed.
+It exists to learn the playback side (devices, callbacks, sample formats) in
+isolation, before the device gets fed real decoded audio from FFmpeg.
+
+#+begin_src C
+// Generated from tone.org by org-babel-tangle. Edit tone.org instead.
+#+end_src
+
+* Sound
+
+Sound is air pressure going up and down quickly. A speaker makes it by moving
+a cone back and forth, and the cone's position over time /is/ the sound.
+
+To play any sound, you tell the sound card where the cone should be at each
+moment. Everything else in this file is about doing that in the right format
+and on time.
+
++ *Frequency*: how many back-and-forth cycles happen per second, measured in
+  Hz. You hear it as pitch. Humans hear roughly from 20 Hz to 20 kHz
+  (20 000 Hz).
++ *Amplitude*: how far the cone moves from its rest position, the height of
+  the wave on the Y axis. You hear it as loudness.
+
+* Sampling
+
+A computer can't store a continuous curve, but it can store numbers. So we
+measure the wave's height at regular intervals: time (X axis) advances in fixed
+steps and each measurement gives a height (Y axis). Each measurement is a
+*sample*. The number of measurements per second is the *sample rate*, which
+sets how finely the X axis is sliced.
+
+** Nyquist, and why 48 kHz
+
+The Nyquist-Shannon theorem says a sample rate ~R~ can represent frequencies
+below ~R / 2~, the /Nyquist frequency/. Anything above it can't be told apart
+from a lower frequency and comes back as a false tone (/aliasing/). Hearing
+stops around 20 kHz, so a sample rate above 40 kHz is needed. Two standards
+settled there: 44.1 kHz (CDs) and 48 kHz (video and most modern hardware).
+
+We use 48 kHz because:
++ Opus, YouTube's main audio codec, always decodes at 48 kHz.
++ PipeWire and most sound cards run at 48 kHz natively, so nothing has to
+  convert the rate.
++ ~main.c~ resamples to 48 kHz, so this test uses the format the real player
+  will use.
+
+#+begin_src C
+#define SAMPLE_RATE 48000
+#+end_src
+
+* Quantization
+
+Each sample is stored as a number of some type, the *sample format*.
+
++ *f32* (~float~): 32-bit float, normally from -1.0 to 1.0. 0 is the cone at
+  rest, -1.0 and 1.0 are the cone fully in or fully out. A float has a 24-bit
+  mantissa, so it's at least as precise as 24-bit integer audio at any level,
+  and values beyond ±1.0 can still be stored. It's miniaudio's default
+  (~MA_DEFAULT_FORMAT~ in ~miniaudio.h~), and what PipeWire mixes in
+  internally.
++ *s16* (~int16_t~): signed 16-bit integer from -32768 to 32767. Each extra bit
+  doubles the number of steps, which is 20 * log10(2), about 6 dB of dynamic
+  range, so 16 bits gives about 96 dB. It's the CD standard. Nothing above full
+  scale fits: a value past 32767 has to be clipped.
+
+** Why f32 here
+
+~ffprobe~ on ~testfiles/test.webm~ says
+~codec_name=opus sample_fmt=fltp sample_rate=48000~: the Opus decoder outputs
+32-bit float, /planar/ (see Channels). AAC, YouTube's other audio codec, also
+decodes to ~fltp~. A conversion happens either way, because the device needs
+interleaved samples and the decoder gives planar ones. With f32 that
+conversion only reorders the samples, their values aren't rounded to integers.
+
+f32 was picked because:
++ It's what the decoder produces and what PipeWire mixes in. With s16 the path
+  would be float → s16 (in ~swr_convert~) → float (in PipeWire): two
+  conversions and one rounding, for nothing.
++ Lossy decoders like Opus can overshoot ±1.0 on loud passages. f32 keeps those
+  peaks, s16 would cut them off flat, which sounds harsh.
++ Volume can be scaled freely. In s16, turning the volume down throws away
+  bits and turning it up overflows.
++ The cost is small: 4 bytes per sample instead of 2, so 384 KB per second of
+  stereo 48 kHz instead of 192 KB.
+
+Values past ±1.0 still get clipped once, because the hardware can't go further
+than full scale: miniaudio clips f32 output after the callback returns (unless
+~config.noClip~ is set). With f32 that happens once, at the very end, after any
+volume change.
+
+The format told to the device must match the bytes written: ~int16_t~ values
+written into an f32 device get read 4 bytes at a time as floats, which plays as
+loud noise.
+
+~testfiles/out.raw~ from ~main.c~ plays with
+~ffplay -f f32le -ar 48000 -ch_layout stereo testfiles/out.raw~.
+
+* Channels
+
+*Mono* has one channel. *Stereo* has two: left (L) and right (R). They can be
+laid out in two ways:
+
++ *Interleaved* (or /packed/): one buffer, channels alternate:
+  ~[L R L R L R]~. miniaudio uses this.
++ *Planar*: one buffer per channel: ~[L L L] [R R R]~. Many FFmpeg decoders
+  output this. The ~p~ in ~fltp~ means planar.
+
+* Samples and frames
+
++ *Sample*: one value for one channel.
++ *Frame*: one sample for every channel at the same moment: ~(L, R)~.
+  In an interleaved stereo buffer, frame ~i~ sits at indices ~2*i~ (L) and
+  ~2*i + 1~ (R).
+
+Sample rates count frames, so stereo at 48 kHz is 96 000 samples per second.
+
+*Buffer size* = ~frame_count * channels * bytes_per_sample~. For 480 frames of
+stereo f32: ~480 * 2 * 4 = 3840~ bytes.
+
+* Headers
+
+| Header      | Used for                                  |
+|-------------+-------------------------------------------|
+| ~math.h~      | ~sin~, ~M_PI~                                 |
+| ~stdio.h~     | ~printf~, ~fprintf~, ~perror~, ~getchar~          |
+| ~stdlib.h~    | ~EXIT_SUCCESS~, ~EXIT_FAILURE~                |
+| ~termios.h~   | raw terminal input (~tcgetattr~, ~tcsetattr~) |
+| ~unistd.h~    | ~STDIN_FILENO~                              |
+| ~miniaudio.h~ | the audio device                          |
+
+~M_PI~ isn't standard C. It comes from POSIX, and glibc's ~math.h~ only
+defines it when GNU/POSIX extensions are on. ~-std=gnu17~ turns them on. With
+~-std=c17~ it would be undefined unless ~_DEFAULT_SOURCE~ is defined.
+
+#+begin_src C
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "miniaudio.h"
+#+end_src
+
+* The math
+
+** Why a sine wave
+
+1. *It's a pure tone, exactly one frequency.* Fourier's theorem says any sound
+   can be built by adding sines of different frequencies and amplitudes, so
+   the sine is the building block of sound. A square or sawtooth wave at
+   440 Hz also contains 880, 1320, 1760 Hz... (harmonics) and sounds buzzy.
+2. *It's how physical things vibrate on their own.* A mass on a spring, a
+   pendulum, a tuning fork and a speaker cone (close to a mass on a spring)
+   all move in sines.
+3. *It's a good test signal.* Because it's pure, errors are easy to hear: a
+   click means a jump in the wave, a wrong pitch means a wrong sample rate,
+   crackling means underruns.
+
+** From the formula to samples
+
+#+begin_example
+value(t) = A * sin(2π * f * t)
+#+end_example
+
++ ~sin~ goes from -1 to 1 and repeats every 2π. Angles are in radians: one
+  full turn is 2π (360°), so 2π is one complete cycle of the wave.
++ ~f * t~ is how many cycles have passed by time ~t~: at 440 Hz, 440 after one
+  second.
++ ~2π * f * t~ turns cycles into the angle ~sin~ needs.
++ ~A~ scales the -1..1 result to the loudness wanted.
+
+In digital audio time comes in frames. Frame ~n~ happens at ~t = n / R~, so:
+
+#+begin_example
+value[n] = A * sin(2π * f * n / R)
+#+end_example
+
+** The phase accumulator
+
+Instead of counting frames, the code keeps a running angle, the *phase*, and
+moves it forward by the same *step* every frame:
+
+#+begin_example
+step  = 2π * f / R      (radians per frame)
+phase = phase + step    (after each frame)
+#+end_example
+
+For 440 Hz at 48 kHz the step is about 0.0576 rad, 1/109 of a turn. One cycle
+lasts 48000 / 440 = 109.09... frames. That isn't a whole number, so one cycle
+can't be precomputed and repeated. The accumulator carries the fractional part
+along naturally.
+
+Why a phase and not a frame counter:
+
+1. *Continuity across callbacks.* The device asks for the wave in chunks. The
+   phase remembers exactly where the last chunk stopped, so the next one
+   continues smoothly. If the wave jumped (say, restarting at ~sin(0)~ every
+   chunk), the cone would have to move instantly. An instant jump contains
+   energy at every frequency, which is heard as a click, and a click every
+   ~10 ms is a buzz.
+2. *Changing frequency smoothly.* Changing ~step~ while playing changes the
+   pitch without a jump, because the angle carries on from where it was. With
+   a counter, a new ~f~ in ~2π * f * n / R~ lands on a completely different
+   angle.
+
+The phase must survive between callbacks, so it can't be a local variable in
+the callback. It lives in a struct owned by ~main~ (see /pUserData/ below):
+
+#+begin_src C
+
+struct tone {
+  double phase;  // current angle in radians, kept in [0, 2π)
+  double step;   // radians to advance per frame: 2π * f / SAMPLE_RATE
+};
+#+end_src
+
+** Wrapping the phase
+
+~sin~ repeats every 2π, so ~sin(x)~ and ~sin(x - 2π)~ are the same value.
+Subtracting 2π once the phase passes it changes nothing in the sound, and keeps
+the number small:
++ a ~double~ has about 16 significant digits. The bigger the number, the
+  coarser the gaps between representable values. A small phase keeps that
+  precision for the fraction, where the pitch lives.
++ ~sin~ of a huge argument is slower and less accurate, since the library has
+  to reduce it to a small angle first anyway.
+
+An ~if~ is enough (no ~while~), because the step is far smaller than 2π.
+
+** Amplitude: 0.2
+
++ ~sin~ already gives -1..1, which is the f32 range, so the value only needs
+  scaling for loudness.
++ 0.2 is 20% of full scale: 20 * log10(0.2) is about -14 dBFS (decibels
+  relative to full scale). A full-scale sine is painfully loud in headphones.
++ ~sin~ works in ~double~, the device wants ~float~. The ~(float)~ cast rounds
+  to the nearest float, about 7 significant digits, far below anything
+  audible.
+
+** 440 Hz and 880 Hz
+
+440 Hz is A4 ("concert A"), the international tuning reference. Doubling a
+frequency raises it exactly one *octave*, so 880 Hz is A5: the same note,
+higher.
+
+* miniaudio
+
+** What it is and how it's built
+
+miniaudio is a single-header C library (~vendor/miniaudio/miniaudio.h~) that
+plays and records audio on every OS through one API. The header has two halves:
++ *declarations*, seen by every ~#include "miniaudio.h"~;
++ *implementation*, tens of thousands of lines, compiled only where
+  ~MINIAUDIO_IMPLEMENTATION~ is defined before the include.
+
+So the implementation is compiled once into ~bin/obj/miniaudio.o~ and linked.
+Compiling it in every file would be slow and give duplicate-symbol errors.
+
+Build flags:
++ ~-isystem vendor/miniaudio~ marks it as a system header, so ~-Wall -Wextra~
+  don't flood the output with warnings from miniaudio's own code.
++ ~-lpthread~: miniaudio creates its own audio thread.
++ ~-lm~: ~sin~ lives in glibc's math library, ~libm~.
+
+** Backends and the context
+
+Every OS has its own audio system: on Linux PulseAudio (which PipeWire
+emulates through ~pipewire-pulse~), ALSA or JACK. A *backend* is miniaudio's
+code for one of them. A *context* (~ma_context~) is the chosen backend with its
+libraries loaded. Passing ~NULL~ as context to ~ma_device_init~ means: create a
+default one and try backends in priority order until one works. That's why
+this code never touches ALSA or PipeWire, and would run unchanged on Windows or
+macOS.
+
+** Push vs pull
+
+A sound card plays at a fixed rate set by its hardware clock, from a small
+buffer split into *periods*. When a period has been played, the next one must
+be filled immediately, or there's a gap or click: an *underrun*.
+
++ *Push*: the program calls ~write(samples)~ and has to keep up with the
+  hardware's timing itself.
++ *Pull*: the device asks for data when it needs it.
+
+miniaudio pulls. It starts its own thread, which waits until the hardware needs
+audio and then calls a function we wrote: the *callback*. We never call it
+ourselves, we only hand miniaudio its address (a function pointer) through
+~config.dataCallback~.
+
+** Periods and frame_count
+
+~miniaudio.h~ defaults to 10 ms periods
+(~MA_DEFAULT_PERIOD_SIZE_IN_MILLISECONDS_LOW_LATENCY~) and 3 of them
+(~MA_DEFAULT_PERIODS~). At 48 kHz, 10 ms is 480 frames, so the callback runs
+about 100 times a second, asking for about 480 frames.
+
+The exact number can change between calls depending on the backend, so the
+callback always loops up to ~frame_count~, never up to a fixed 480.
+
+Smaller periods mean lower latency but more risk of underruns. 10 ms is plenty
+for a podcast player.
+
+** The callback signature
+
+The callback's type is ~ma_device_data_proc~. miniaudio is the caller, so it
+decides the parameters, and ours must match exactly:
+
+| Parameter   | Meaning                                                                     |
+|-------------+-----------------------------------------------------------------------------|
+| ~dev~         | the device calling. ~dev->pUserData~ returns what was put in ~config.pUserData~ |
+| ~out~         | buffer to fill: ~frame_count * channels~ samples in the configured format     |
+| ~in~          | microphone input for capture devices. ~NULL~ for playback                     |
+| ~frame_count~ | how many frames to write this time                                          |
+
+~out~ is ~void*~ because miniaudio supports many formats. We know we asked for
+f32, so we cast it to ~float*~.
+
+miniaudio zeroes ~out~ before calling, so anything not written plays as
+silence. That's why an empty callback plays silence and not noise.
+
+** Real-time rules
+
+The callback runs on the audio thread with a deadline of a few milliseconds.
+Being late is audible. So inside it, nothing that can block or take
+unpredictable time:
++ ~malloc~ / ~free~ (the allocator may take a lock)
++ ~printf~ and file I/O (system calls, may block on disk or terminal)
++ mutexes the main thread might hold
++ sleeping or waiting
+
+Only math and copying memory that's already prepared. That's why in
+minipodcast decoding stays on the main thread and the callback only copies
+already-decoded samples.
+
+** pUserData
+
+The callback's signature is fixed, so state can't be passed as an extra
+parameter. miniaudio offers one ~void*~ slot for it:
+
+1. in ~main~: ~config.pUserData = &state;~. miniaudio stores the address and
+   never looks at what's there.
+2. in the callback: ~dev->pUserData~ gives it back, cast to the real type.
+
+This "user data" pointer is the standard C pattern for callbacks (pthreads,
+GLFW, FFmpeg's I/O callbacks all have one). It's ~void*~ because the library
+can't know our type.
+
++ *Lifetime*: ~state~ lives on ~main~'s stack. That's fine because
+  ~ma_device_uninit~ runs before ~main~ returns, so the callback never touches
+  it after it's gone. Rule: user data must outlive the device.
++ *Threads*: two threads can reach ~state~, but ~main~ doesn't touch it after
+  ~ma_device_start~, so they never use it at the same time. The real player
+  shares data continuously and will need a thread-safe ring buffer.
+
+* The callback
+
+** Filling one frame
+
+For each frame: compute the wave's value at the current phase, write it to both
+channels, advance the phase and wrap it. The same value goes to L and R: the
+signal is mono, played centered on both speakers.
+
+#+name: fill-frame
+#+begin_src C :tangle no
+float value = (float)(0.2 * sin(t->phase));
+samples[2 * i] = value;      // left
+samples[2 * i + 1] = value;  // right
+t->phase += t->step;
+if (t->phase >= 2.0 * M_PI) {
+  t->phase -= 2.0 * M_PI;
+}
+#+end_src
+
+** Around it
+
++ ~(void)in;~ "uses" the unused parameter: it says we ignore it on purpose and
+  silences ~-Wunused-parameter~.
++ A cast creates a new value, it doesn't change the variable, so it's stored in
+  ~samples~. Both pointers hold the same address. The ~float*~ type tells the
+  compiler each element is 4 bytes, so ~samples[k]~ skips the right number of
+  bytes. A ~void*~ can't be indexed at all, ~void~ has no size.
++ ~i~ is ~ma_uint32~ like ~frame_count~, so the comparison doesn't mix signed
+  and unsigned. ~<~ and not ~<=~: valid frames are ~0~ to ~frame_count - 1~,
+  one more would write past the end of miniaudio's buffer.
+
+The ~<<fill-frame>>~ line is a noweb reference: tangling replaces it with the
+block above, indented to match.
+
+#+begin_src C
+
+static void callback(ma_device* dev, void* out, const void* in,
+                     ma_uint32 frame_count) {
+  (void)in;
+  float* samples = (float*)out;
+  struct tone* t = (struct tone*)dev->pUserData;
+
+  for (ma_uint32 i = 0; i < frame_count; i++) {
+    <<fill-frame>>
+  }
+}
+#+end_src
+
+* main
+
+** Configuring the device
+
+~status~ starts as failure. Only the line that proves everything worked sets
+it to success, and every path ends in one ~cleanup~ block.
+
+~state~ is the tone, owned by ~main~ and lent to the callback. The designated
+initializer (~.phase = ...~) names each field instead of relying on order.
+
+~ma_device~ is a struct /we/ provide memory for: declared as a variable, passed
+as ~&device~. (FFmpeg's ~*_alloc()~ allocate for you, miniaudio doesn't.) An
+uninitialized ~ma_device*~ would point at random memory.
+
+~ma_device_config_init~ fills in defaults. Fields left at 0 mean "use the
+device's native value". Format, channels and rate are set explicitly because
+the bytes the callback writes must match them. If the hardware runs something
+else, miniaudio converts internally.
+
+#+begin_src C
+
+int main(void) {
+  int status = EXIT_FAILURE;
+  struct tone state = {.phase = 0.0, .step = 2.0 * M_PI * 440.0 / SAMPLE_RATE};
+  ma_device device;
+
+  ma_device_config config = ma_device_config_init(ma_device_type_playback);
+  config.playback.format = ma_format_f32;
+  config.playback.channels = 2;
+  config.sampleRate = SAMPLE_RATE;
+  config.dataCallback = callback;
+  config.pUserData = &state;
+#+end_src
+
+** Opening and starting
+
++ ~ma_device_init(NULL, &config, &device)~ opens the device with the default
+  context.
++ ~ma_device_start~ starts the audio thread. From here the callback runs
+  repeatedly.
+
+Both return an ~ma_result~: ~MA_SUCCESS~ (0) or an error, which
+~ma_result_description~ turns into text (like ~av_err2str~ in FFmpeg).
+
+Cleanup rule: only uninit what was successfully inited. If init fails, ~device~
+holds nothing valid, so return right away. If start fails, the device /was/
+inited, so go through ~cleanup~.
+
+#+begin_src C -i
+
+  ma_result res = ma_device_init(NULL, &config, &device);
+  if (res != MA_SUCCESS) {
+    fprintf(stderr, "Error: initializing audio device:\n   %s\n",
+            ma_result_description(res));
+    return status;
+  }
+
+  res = ma_device_start(&device);
+  if (res != MA_SUCCESS) {
+    fprintf(stderr, "Error: starting audio device:\n   %s\n",
+            ma_result_description(res));
+    goto cleanup;
+  }
+#+end_src
+
+** Waiting for q
+
+The kernel's terminal driver normally holds typed characters until Enter
+(/canonical mode/, which is what makes Backspace work) and echoes every key.
+To quit on a single ~q~, both are turned off:
+
++ ~struct termios~ holds all terminal settings. ~c_lflag~ ("local flags") is a
+  bitmask, one bit per on/off option.
++ ~ICANON~ is line buffering, ~ECHO~ is echoing. ~ICANON | ECHO~ combines both
+  bits, ~~~ flips every bit, and the ~&=~ clears those two while keeping the
+  rest: the standard idiom for clearing bits.
++ Without ~ICANON~, a read returns as soon as 1 byte arrives (~c_cc[VMIN]~,
+  1 by default on Linux).
++ ~TCSANOW~ applies the change immediately.
++ The settings belong to the terminal, not the program, and outlive it. So the
+  original ones are restored before exiting. If the program dies first, the
+  shell is left without echo, and typing ~reset~ fixes it.
++ It only works if stdin /is/ a terminal. From a pipe or an editor's run
+  command, ~tcgetattr~ fails with "Inappropriate ioctl for device", which is
+  what ~perror~ prints.
+
+While ~main~ is blocked in ~getchar~ it uses no CPU, and the audio thread keeps
+calling the callback. That's why the tone plays while the program "waits". The
+real player keeps this split: main thread for input and decoding, audio thread
+for playback.
+
+#+begin_src C -i
+
+  struct termios oldt;
+  if (tcgetattr(STDIN_FILENO, &oldt) != 0) {
+    perror("tcgetattr");
+    goto cleanup;
+  }
+  struct termios newt = oldt;
+  newt.c_lflag &= ~(ICANON | ECHO);
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) != 0) {
+    perror("tcsetattr");
+    goto cleanup;
+  }
+
+  printf("Playing 440 Hz, press 'q' to quit\n");
+  int ch;
+  while ((ch = getchar()) != 'q' && ch != EOF) {
+  }
+
+  tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+  status = EXIT_SUCCESS;
+#+end_src
+
+** Cleanup
+
+~ma_device_uninit~ stops the device, waits for the audio thread to finish and
+releases the backend. After it returns the callback can't run anymore, which is
+what makes lending ~state~ from ~main~'s stack safe.
+
+#+begin_src C
+
+cleanup:
+  ma_device_uninit(&device);
+  return status;
+}
+#+end_src
+
+* Building
+
+Tangle (~C-c C-v t~), then:
+
+#+begin_src sh :tangle no
+gcc -std=gnu17 -Wall -Wextra -isystem vendor/miniaudio tone.c bin/obj/miniaudio.o \
+    -o bin/tone -lpthread -lm && ./bin/tone
+#+end_src

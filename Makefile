@@ -40,6 +40,13 @@ $(MA_OBJ): $(MA_DIR)/miniaudio.c $(MA_DIR)/miniaudio.h
 	mkdir -p $(dir $@)
 	$(CC) $(MA_CFLAGS) -c $< -o $@
 
+TONE_TARGET = $(dir $(TARGET))tone
+
+tone: $(TONE_TARGET)
+
+$(TONE_TARGET): tone.c $(MA_OBJ) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $< $(MA_OBJ) -o $@ $(LDFLAGS) -lpthread -lm
 
 run: $(TARGET)
 	./$(TARGET) testfiles/test.webm
@@ -58,4 +65,4 @@ format:
 clean:
 	rm -rf bin compile_flags.txt
 
-.PHONY: all run debug lint format clean
+.PHONY: all run debug lint format clean tone

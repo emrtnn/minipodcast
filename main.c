@@ -22,7 +22,7 @@ static void usage(FILE* out, const char* prog) {
           prog);
 }
 
-// Converts one decoded frame to the output format (s16 stereo 48 kHz) and
+// Converts one decoded frame to the output format (f32 stereo 48 kHz) and
 // writes it to out. A NULL frame flushes the resampler: it hands out the
 // samples it still buffers. Returns 0 on success or a negative AVERROR code.
 static int resample(SwrContext* swr, const AVFrame* frame, FILE* out) {
@@ -36,8 +36,8 @@ static int resample(SwrContext* swr, const AVFrame* frame, FILE* out) {
     return max_out;  // error, or nothing buffered to flush
   }
 
-  // 2 channels x 2 bytes (s16) per sample
-  size_t sample_size = 2 * sizeof(int16_t);
+  // 2 channels x 4 bytes (f32) per sample
+  size_t sample_size = 2 * sizeof(float);
   uint8_t* buf = malloc((size_t)max_out * sample_size);
   if (buf == NULL) {
     return AVERROR(ENOMEM);
@@ -198,11 +198,11 @@ int main(int argc, char* argv[]) {
   // rates are 44100 Hz and 48000 Hz (video, Opus).
   //
   // **Sample format (bit depth)**: how each number is stored.
-  // - s16: signed 16-bit int. Classic CD and audio-device format
-  // - flt: signed 32-bit float, normally from -1.0 to 1.0. Decoders like this
-  // better because the math is simpler and it doesn't overflow in the middle of
-  // a calculation. When converting to s16, values outside ±1.0 have to be
-  // clipped.
+  // - s16: signed 16-bit int. Classic CD format. Values outside its range have
+  // to be clipped.
+  // - flt: 32-bit float, normally from -1.0 to 1.0, but it can go past that
+  // without overflowing. Opus decodes to it and PipeWire mixes in it, so we
+  // output it too and the values never get rounded to integers.
   //
   // Planar vs Interleaved: the two ways to put several channels in memory.
   // - **Planar**: the p in fltp: one array per channel, L L L L and R R R R
@@ -210,7 +210,7 @@ int main(int argc, char* argv[]) {
   // devices want this.
 
   AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
-  ret = swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, 48000,
+  ret = swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_FLT, 48000,
                             &decoder_ctx->ch_layout, decoder_ctx->sample_fmt,
                             decoder_ctx->sample_rate, 0, NULL);
 
